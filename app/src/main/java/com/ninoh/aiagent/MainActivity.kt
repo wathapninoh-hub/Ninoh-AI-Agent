@@ -14,6 +14,10 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import org.json.JSONObject
+import org.json.JSONArray
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
@@ -25,6 +29,8 @@ class MainActivity : Activity() {
     private lateinit var modelStatus: TextView
     private var mode = "Chat"
     private var modelPath = ""
+    private var onlineMode = true
+    private val apiModel: String get() = prefs.getString("api_model", "gemini-3.1-flash-lite") ?: "gemini-3.1-flash-lite"
     private val prefs by lazy { getSharedPreferences("ninoh", MODE_PRIVATE) }
 
     companion object {
@@ -36,6 +42,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         modelPath = prefs.getString("model_path", "") ?: ""
+        onlineMode = prefs.getBoolean("online_mode", true)
         buildScreen()
         append("NINOH AI AGENT", "Tongasoa! Safidio ny Model GGUF raha hampiasa ny AI offline.")
         refreshModel()
@@ -56,7 +63,8 @@ class MainActivity : Activity() {
         }
         root.addView(title)
         addNavRow(listOf("Chat", "Coding", "Humanizer"))
-        addNavRow(listOf("Detector", "Import TXT", "Rules", "Model"))
+        addNavRow(listOf("Online", "Offline"))
+        addNavRow(listOf("Detector", "Import TXT", "Rules", "Model", "API"))
         modelStatus = TextView(this).apply {
             textSize = 12f
             setTextColor(Color.rgb(160, 190, 220))
@@ -99,6 +107,9 @@ class MainActivity : Activity() {
                 isAllCaps = false
                 setOnClickListener {
                     when (label) {
+                        "API" -> editApiSettings()
+                        "Online" -> { onlineMode = true; prefs.edit().putBoolean("online_mode", true).apply(); refreshModel(); append("MODE", "Online API no voafidy.") }
+                        "Offline" -> { onlineMode = false; prefs.edit().putBoolean("online_mode", false).apply(); refreshModel(); append("MODE", "Offline no voafidy.") }
                         "Rules" -> editRules()
                         "Model" -> pickModel()
                         "Import TXT" -> pickText()
@@ -120,7 +131,42 @@ class MainActivity : Activity() {
     }
 
     private fun refreshModel() {
-        modelStatus.text = if (modelPath.isBlank()) "Model: mbola tsy misy — tsindrio Model" else "Model: ${File(modelPath).name}"
+        val state = if (onlineMode) "ONLINE • $apiModel" else "OFFLINE"
+        modelStatus.text = "$state | " + if (modelPath.isBlank()) "Model local: tsy misy" else "Model: ${File(modelPath).name}"
+    }
+
+    private fun editApiSettings() {
+        val keyField = EditText(this).apply {
+            hint = "Gemini API Key"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+            setText(prefs.getString("api_key", "") ?: "")
+        }
+        val modelField = EditText(this).apply {
+            hint = "Model ID"
+            setSingleLine(true)
+            setText(apiModel)
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(28, 8, 28, 0)
+            addView(keyField)
+            addView(modelField)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Gemini API Settings")
+            .setMessage("Ampidiro ny API Key-nao. Aza zaraina amin'olona ilay key.")
+            .setView(panel)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                prefs.edit()
+                    .putString("api_key", keyField.text.toString().trim())
+                    .putString("api_model", modelField.text.toString().trim().ifBlank { "gemini-3.1-flash-lite" })
+                    .putBoolean("online_mode", true).apply()
+                onlineMode = true
+                refreshModel()
+                Toast.makeText(this, "Voatahiry ny API settings.", Toast.LENGTH_SHORT).show()
+            }.show()
     }
 
     private fun pickModel() {
@@ -218,7 +264,12 @@ class MainActivity : Activity() {
     private fun sendMessage() {
         val message = input.text.toString().trim()
         if (message.isEmpty()) return
-        if (modelPath.isBlank() || !File(modelPath).exists()) {
+        if (onlineMode && (prefs.getString("api_key", "") ?: "").isBlank()) {
+            editApiSettings()
+            Toast.makeText(this, "Ampidiro aloha ny Gemini API Key.", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!onlineMode && (modelPath.isBlank() || !File(modelPath).exists())) {
             Toast.makeText(this, "Ampidiro aloha ny modely GGUF ao amin'ny Model.", Toast.LENGTH_LONG).show()
             return
         }
@@ -232,11 +283,43 @@ class MainActivity : Activity() {
         }
         val task = if (mode == "Humanizer") "Revise this text for clarity and natural readability:\n$message" else message
         val prompt = "$role\nUser rules: $rules\nUser: $task\nAssistant:"
-        append("NINOH", "Miasa offline... mety haharitra arakaraka ny modely sy ny finday.")
+        append("NINOH", if (onlineMode) "Mifandray amin'ny Gemini API..." else "Miasa offline...")
         worker.execute {
-            val answer = try { nativeGenerate(modelPath, prompt, 512).ifBlank { "Tsy nisy valiny navoakan'ny modely." } }
-            catch (e: Exception) { "Nisy olana tamin'ny modely: ${e.message}" }
+            val answer = try {
+                if (onlineMode) callGeminiApi(prompt)
+                else nativeGenerate(modelPath, prompt, 512).ifBlank { "Tsy nisy valiny navoakan'ny modely." }
+            } catch (e: Exception) { "Nisy olana: ${e.message}" }
             append("NINOH", answer)
+        }
+    }
+
+    private fun callGeminiApi(prompt: String): String {
+        val key = prefs.getString("api_key", "") ?: throw IllegalStateException("Tsy mbola misy API Key.")
+        val endpoint = URL("https://generativelanguage.googleapis.com/v1beta/models/$apiModel:generateContent")
+        val connection = endpoint.openConnection() as HttpURLConnection
+        try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 20000
+            connection.readTimeout = 60000
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            connection.setRequestProperty("x-goog-api-key", key)
+            val payload = JSONObject().put("contents", JSONArray().put(
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+            )).put("generationConfig", JSONObject().put("temperature", 0.7).put("maxOutputTokens", 2048))
+            connection.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val status = connection.responseCode
+            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+            val raw = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            if (status !in 200..299) {
+                val detail = try { JSONObject(raw).optJSONObject("error")?.optString("message") } catch (_: Exception) { null }
+                throw IllegalStateException("HTTP $status: ${detail ?: raw.take(250)}")
+            }
+            val parts = JSONObject(raw).optJSONArray("candidates")?.optJSONObject(0)
+                ?.optJSONObject("content")?.optJSONArray("parts")
+            return parts?.optJSONObject(0)?.optString("text").orEmpty().ifBlank { "Tsy nisy valiny navoakan'ny API." }
+        } finally {
+            connection.disconnect()
         }
     }
 
